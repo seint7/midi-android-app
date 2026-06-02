@@ -1,0 +1,1655 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>MIDI App</title>
+  <script src="vendor/opensheetmusicdisplay-1.8.9.min.js"></script>
+  <script src="vendor/tonejs-midi-2.0.28.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; min-height: 100%; background: #fafafa; font-family: sans-serif; overflow-x: hidden; touch-action: none; }
+    #osmdCanvas {
+      width: 100%; min-height: 100%; padding: 16px; background: #fff;
+      transform-origin: 0 0;
+      will-change: transform;
+      position: relative;
+    }
+    #overlayCursor {
+      position: absolute;
+      top: 0; left: 0;
+      width: 5px;
+      height: 0;
+      background: rgba(0, 188, 212, 0.95);
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.9), 0 0 8px rgba(0,188,212,0.85);
+      pointer-events: none;
+      display: none;
+      z-index: 9999;
+      will-change: transform;
+    }
+
+    body.horizontal-mode { overflow-x: auto !important; overflow-y: hidden !important; touch-action: pan-x !important; }
+    body.horizontal-mode #osmdCanvas {
+      width: max-content !important;
+      min-width: 100% !important;
+      height: auto !important;
+      padding-bottom: 120px;
+    }
+  </style>
+</head>
+<body class="horizontal-mode">
+  <div id="osmdCanvas"></div>
+
+  <script>
+    let osmd = null;
+    let isHorizontal = true;
+    let isAutoFollowEnabled = true;
+    let totalMeasures = 0;
+    let midiData = null;
+    let scoreProfile = null;
+    let isOverlayVisible = true;
+    let scoreMeasureTicks = null;
+    let scoreEvents = null;
+    let rawMeasureBoundaries = null;
+    let isRenderComplete = false;
+    let renderedHorizontalMode = null;
+    let lastFollowMeasure = -1;
+    let currentZoom = 1.0;
+    let lastSliderUpdateTime = 0;
+    let activeMeasureBoundaries = null;
+    let measureBboxCache = new Map();
+    let lastOverlayPlacement = null;
+    let pendingScoreXml = null;
+    let scoreAnalysisTimer = null;
+    const DEBUG_LOGS = false;
+    const PERF_LOGS = false;
+    const perfStart = performance.now();
+
+    function debugLog(...args) {
+      if (DEBUG_LOGS) console.log(...args);
+    }
+
+    function perfLog(label, extra = "") {
+      if (!PERF_LOGS) return;
+      const elapsed = Math.round(performance.now() - perfStart);
+      console.log(`[perf] js +${elapsed}ms ${label}${extra ? " " + extra : ""}`);
+    }
+
+    function runWhenIdle(fn, timeout = 3000) {
+      if ('requestIdleCallback' in window) {
+        window.requestIdleCallback(fn, { timeout });
+      } else {
+        setTimeout(fn, timeout);
+      }
+    }
+
+    function forceOsmdHorizontalRules(targetOsmd, enabled) {
+      if (!targetOsmd) return;
+      try {
+        targetOsmd.setOptions({
+          renderSingleHorizontalStaffline: enabled,
+          pageFormat: enabled ? 'Endless' : undefined,
+          newSystemFromXML: false,
+          newSystemFromNewPageInXML: false,
+          newPageFromXML: false,
+        });
+      } catch (_) {}
+      try { targetOsmd.EngravingRules.RenderSingleHorizontalStaffline = enabled; } catch (_) {}
+      try { targetOsmd.rules.RenderSingleHorizontalStaffline = enabled; } catch (_) {}
+      try { targetOsmd.EngravingRules.NewSystemAtXMLNewSystemAttribute = false; } catch (_) {}
+      try { targetOsmd.EngravingRules.NewSystemAtXMLNewPageAttribute = false; } catch (_) {}
+      try { targetOsmd.EngravingRules.NewPageAtXMLNewPageAttribute = false; } catch (_) {}
+      try { targetOsmd.rules.NewSystemAtXMLNewSystemAttribute = false; } catch (_) {}
+      try { targetOsmd.rules.NewSystemAtXMLNewPageAttribute = false; } catch (_) {}
+      try { targetOsmd.rules.NewPageAtXMLNewPageAttribute = false; } catch (_) {}
+      if (enabled) {
+        try { targetOsmd.setPageFormat('Endless'); } catch (_) {}
+      }
+    }
+
+    function getMidiClass() { return window.Midi?.Midi || window.Midi; }
+
+    function base64ToUint8Array(base64) {
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    window.onMusicXmlReceived = async function (base64Data) {
+      const started = performance.now();
+      perfLog("score received", `base64Chars=${base64Data ? base64Data.length : 0}`);
+      isRenderComplete = false;
+      scoreProfile = null;
+      scoreMeasureTicks = null;
+      scoreEvents = null;
+      try {
+        const decodeStarted = performance.now();
+        const bytes = base64ToUint8Array(base64Data);
+        const xmlString = new TextDecoder('utf-8').decode(bytes);
+        perfLog("score decoded", `bytes=${bytes.length} decodeMs=${Math.round(performance.now() - decodeStarted)}`);
+        pendingScoreXml = xmlString;
+        await renderScore(xmlString);
+        perfLog("score received done", `totalMs=${Math.round(performance.now() - started)}`);
+      } catch (e) {
+        console.error("JS: Error in onMusicXmlReceived", e);
+      }
+    };
+
+    window.handleMidiFromNative = async function (base64Data) {
+      const started = performance.now();
+      perfLog("midi received", `base64Chars=${base64Data ? base64Data.length : 0}`);
+      try {
+        const decodeStarted = performance.now();
+        const bytes = base64ToUint8Array(base64Data);
+        perfLog("midi decoded", `bytes=${bytes.length} decodeMs=${Math.round(performance.now() - decodeStarted)}`);
+        const parseStarted = performance.now();
+        midiData = new (getMidiClass())(bytes.buffer);
+        perfLog("midi parsed", `tracks=${midiData.tracks.length} parseMs=${Math.round(performance.now() - parseStarted)}`);
+
+        const trackInfos = [];
+        let noteIdx = 0;
+        midiData.tracks.forEach((track) => {
+          if (track.notes.length === 0) return;
+          trackInfos.push({
+            name: track.name || 'Track ' + (noteIdx + 1),
+            enabled: true
+          });
+          noteIdx++;
+        });
+        if (window.AndroidApp && AndroidApp.setMidiTracks) {
+          AndroidApp.setMidiTracks(JSON.stringify(trackInfos));
+        }
+
+        // Build measure boundary map using real tempo/time-sig data
+        try {
+          const boundaryStarted = performance.now();
+          rawMeasureBoundaries = buildMeasureBoundaries(midiData);
+          perfLog("measure map built", `measures=${rawMeasureBoundaries.ms.length} mapMs=${Math.round(performance.now() - boundaryStarted)} lastMs=${rawMeasureBoundaries.ms[rawMeasureBoundaries.ms.length-1]}`);
+          publishMeasureBoundaries();
+          scheduleScoreAnalysis();
+        } catch (e) {
+          console.error("[measureMap] build failed", e);
+        }
+        perfLog("midi received done", `totalMs=${Math.round(performance.now() - started)}`);
+      } catch (e) {
+        console.error("JS: Error in handleMidiFromNative", e);
+      }
+    };
+
+    function buildMeasureBoundaries(midi) {
+      const ppq = midi.header.ppq || 480;
+      let sigs = (midi.header.timeSignatures || []).slice()
+        .map(s => ({ ticks: s.ticks | 0, num: s.timeSignature[0], den: s.timeSignature[1] }))
+        .sort((a, b) => a.ticks - b.ticks);
+      if (sigs.length === 0 || sigs[0].ticks > 0) {
+        sigs.unshift({ ticks: 0, num: 4, den: 4 });
+      }
+      const totalTicks = midi.durationTicks || 0;
+      const msArr = [];
+      const tickArr = [];
+      let curTick = 0;
+      let sigIdx = 0;
+      let safety = 0;
+      while (curTick <= totalTicks && safety < 100000) {
+        while (sigIdx + 1 < sigs.length && sigs[sigIdx + 1].ticks <= curTick) sigIdx++;
+        const { num, den } = sigs[sigIdx];
+        const measureTicks = Math.round(num * (4 / den) * ppq);
+        const sec = midi.header.ticksToSeconds(curTick);
+        tickArr.push(curTick);
+        msArr.push(Math.round(sec * 1000));
+        curTick += measureTicks;
+        safety++;
+      }
+      const firstNotes = buildFirstNoteSeekMap(midi, tickArr, msArr);
+      return {
+        ms: msArr,
+        tick: tickArr,
+        seekMs: firstNotes.seekMs,
+        seekTick: firstNotes.seekTick,
+        durationMs: Math.round((midi.duration || 0) * 1000)
+      };
+    }
+
+    function buildFirstNoteSeekMap(midi, tickArr, msArr) {
+      const firstTick = tickArr.map(() => null);
+      const findMeasure = (tick) => {
+        let lo = 0, hi = tickArr.length - 1, ans = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (tickArr[mid] <= tick) { ans = mid; lo = mid + 1; }
+          else hi = mid - 1;
+        }
+        return ans;
+      };
+      midi.tracks.forEach(track => {
+        track.notes.forEach(note => {
+          const tick = note.ticks || 0;
+          const idx = findMeasure(tick);
+          if (idx < 0 || idx >= firstTick.length) return;
+          if (firstTick[idx] === null || tick < firstTick[idx]) firstTick[idx] = tick;
+        });
+      });
+      const preRollMs = 250;
+      const seekMs = [];
+      const seekTick = [];
+      for (let i = 0; i < tickArr.length; i++) {
+        const noteTick = firstTick[i];
+        if (noteTick === null) {
+          seekMs.push(msArr[i]);
+          seekTick.push(tickArr[i]);
+          continue;
+        }
+        const noteMs = Math.round(midi.header.ticksToSeconds(noteTick) * 1000);
+        seekMs.push(Math.max(0, noteMs - preRollMs));
+        seekTick.push(noteTick);
+      }
+      return { seekMs, seekTick };
+    }
+
+    function publishMeasureBoundaries() {
+      if (!rawMeasureBoundaries) return;
+      let boundaries = normalizeMeasureBoundaries(rawMeasureBoundaries, totalMeasures);
+      try {
+        if (scoreProfile && midiData) {
+          const midiProfile = buildMidiMeasureProfile(midiData, rawMeasureBoundaries.tick);
+          const alignment = alignScoreMeasures(scoreProfile, midiProfile);
+          if (scoreMeasureTicks && scoreEvents && scoreEvents.length > 8) {
+            boundaries = normalizeMeasureBoundaries(
+              buildSegmentedMeasureBoundaries(midiData, scoreMeasureTicks, scoreEvents),
+              totalMeasures
+            );
+          }
+          const driftMeasures = estimateLinearDrift(alignment.mapping, scoreProfile.length, midiProfile.length);
+          boundaries.alignmentOffset = alignment.offset;
+          boundaries.alignmentScore = alignment.score;
+          boundaries.driftMeasures = driftMeasures;
+          debugLog("[measureMap] using segmented boundaries measures=" + boundaries.ms.length
+            + " lastTick=" + boundaries.tick[boundaries.tick.length - 1]
+            + " lastMs=" + boundaries.ms[boundaries.ms.length - 1]
+            + " anchors=" + (boundaries.segmentedAnchors || "none"));
+          debugLog("[measureAlign] offset=" + alignment.offset
+            + " score=" + alignment.score.toFixed(2)
+            + " drift=" + driftMeasures.toFixed(2)
+            + " map=" + alignment.mapping.slice(0, 12).join(",")
+            + "..." + alignment.mapping.slice(-6).join(",")
+            + " scoreMeasures=" + scoreProfile.length
+            + " midiMeasures=" + midiProfile.length);
+        } else {
+          debugLog("[measureAlign] pending scoreProfile=" + !!scoreProfile + " midi=" + !!midiData);
+        }
+      } catch (e) {
+        console.error("[measureAlign] failed; using raw boundaries", e);
+      }
+      if (window.AndroidApp && AndroidApp.setMeasureBoundaries) {
+        activeMeasureBoundaries = boundaries;
+        AndroidApp.setMeasureBoundaries(JSON.stringify(boundaries));
+      }
+    }
+
+    function scheduleScoreAnalysis() {
+      if (!pendingScoreXml || !midiData || !rawMeasureBoundaries) return;
+      if (scoreAnalysisTimer) clearTimeout(scoreAnalysisTimer);
+      perfLog("score analysis scheduled");
+      scoreAnalysisTimer = setTimeout(() => {
+        scoreAnalysisTimer = null;
+        runWhenIdle(() => {
+          try {
+            const started = performance.now();
+            perfLog("score analysis start");
+            const parsedScore = parseMusicXmlProfile(pendingScoreXml, midiData?.header?.ppq || 480);
+            scoreProfile = parsedScore.measures;
+            scoreMeasureTicks = parsedScore.measureTicks;
+            scoreEvents = parsedScore.events;
+            perfLog("score analysis parsed", `measures=${scoreProfile.length} events=${scoreEvents.length} parseMs=${Math.round(performance.now() - started)}`);
+            debugLog("[measureAlign] deferred profile measures=" + scoreProfile.length
+              + " scoreEvents=" + scoreEvents.length
+              + " scoreDurationTicks=" + scoreMeasureTicks.reduce((a, b) => a + b, 0));
+            const publishStarted = performance.now();
+            publishMeasureBoundaries();
+            perfLog("score analysis published", `publishMs=${Math.round(performance.now() - publishStarted)} totalMs=${Math.round(performance.now() - started)}`);
+          } catch (e) {
+            console.error("[measureAlign] deferred analysis failed", e);
+          }
+        }, 4000);
+      }, 2500);
+    }
+
+    function normalizeMeasureBoundaries(boundaries, scoreMeasureCount) {
+      if (!scoreMeasureCount || scoreMeasureCount <= 0) return boundaries;
+      const count = Math.min(scoreMeasureCount, boundaries.ms.length);
+      return {
+        ...boundaries,
+        ms: boundaries.ms.slice(0, count),
+        tick: boundaries.tick.slice(0, count),
+        seekMs: (boundaries.seekMs || boundaries.ms).slice(0, count),
+        seekTick: (boundaries.seekTick || boundaries.tick).slice(0, count),
+        durationMs: boundaries.durationMs
+      };
+    }
+
+    function buildScoreMeasureBoundaries(midi, measureTicks) {
+      const tickArr = [];
+      const msArr = [];
+      const scoreTotalTicks = measureTicks.reduce((a, b) => a + Math.max(1, b), 0);
+      const midiEndTick = getLastNoteEndTick(midi);
+      const tickScale = (scoreTotalTicks > 0 && midiEndTick > 0) ? midiEndTick / scoreTotalTicks : 1.0;
+      let curTick = 0;
+      for (const len of measureTicks) {
+        tickArr.push(Math.round(curTick));
+        msArr.push(Math.round(midi.header.ticksToSeconds(curTick) * 1000));
+        curTick += Math.max(1, len) * tickScale;
+      }
+      if (tickArr.length === 0) return rawMeasureBoundaries;
+      const firstNotes = buildFirstNoteSeekMap(midi, tickArr, msArr);
+      const result = {
+        ms: msArr,
+        tick: tickArr,
+        seekMs: firstNotes.seekMs,
+        seekTick: firstNotes.seekTick,
+        durationMs: Math.round((midi.duration || 0) * 1000)
+      };
+      result.scoreTotalTicks = Math.round(scoreTotalTicks);
+      result.midiEndTick = Math.round(midiEndTick);
+      result.tickScale = tickScale;
+      return result;
+    }
+
+    function buildAnchoredMeasureBoundaries(midi, measureTicks, events) {
+      const scoreStarts = [];
+      let scoreTick = 0;
+      for (const len of measureTicks) {
+        scoreStarts.push(scoreTick);
+        scoreTick += Math.max(1, len);
+      }
+      const anchors = alignEventTimelines(events, collectMidiEvents(midi));
+      const rawTicks = rawMeasureBoundaries?.tick || [];
+      const tickArr = scoreStarts.map((tick, index) => {
+        const anchoredTick = Math.round(mapScoreTickToMidiTick(tick, anchors));
+        const rawTick = rawTicks[index];
+        if (typeof rawTick === "number") return Math.min(anchoredTick, rawTick);
+        return anchoredTick;
+      });
+      const msArr = tickArr.map(tick => Math.round(midi.header.ticksToSeconds(tick) * 1000));
+      const firstNotes = buildFirstNoteSeekMap(midi, tickArr, msArr);
+      const lastAnchor = anchors[anchors.length - 1] || { scoreTick: 0, midiTick: 0 };
+      return {
+        ms: msArr,
+        tick: tickArr,
+        seekMs: firstNotes.seekMs,
+        seekTick: firstNotes.seekTick,
+        durationMs: Math.round((midi.duration || 0) * 1000),
+        anchorCount: anchors.length,
+        lastAnchorScoreTick: lastAnchor.scoreTick,
+        lastAnchorMidiTick: lastAnchor.midiTick
+      };
+    }
+
+    function buildSegmentedMeasureBoundaries(midi, measureTicks, events) {
+      const scoreStarts = [];
+      let scoreTick = 0;
+      for (const len of measureTicks) {
+        scoreStarts.push(scoreTick);
+        scoreTick += Math.max(1, len);
+      }
+      const scoreTotalTick = Math.max(1, scoreTick);
+      const midiEndTick = Math.max(1, getLastNoteEndTick(midi));
+      const anchors = alignEventTimelines(events, collectMidiEvents(midi));
+      // Use the FULL set of alignment anchors as piecewise-linear control points,
+      // not just 0/33/66/100%. The DP alignment guarantees the anchor list is
+      // monotonic in both score- and midi-tick, so densifying is safe — and it
+      // removes the long linear segments whose interpolation error drifted the
+      // per-measure times away from the real MIDI timeline (visibly offsetting the
+      // cursor on songs with tempo changes). Monotonic cleaning below stays as a guard.
+      const control = [{ scoreTick: 0, midiTick: 0 }];
+      for (const a of anchors) {
+        if (!a || a.scoreTick <= 0 || a.scoreTick >= scoreTotalTick) continue;
+        if (a.midiTick <= 0 || a.midiTick >= midiEndTick) continue;
+        control.push({ scoreTick: a.scoreTick, midiTick: a.midiTick });
+      }
+      control.push({ scoreTick: scoreTotalTick, midiTick: midiEndTick });
+      control.sort((a, b) => a.scoreTick - b.scoreTick);
+
+      const cleaned = [];
+      for (const a of control) {
+        const last = cleaned[cleaned.length - 1];
+        if (!last) {
+          cleaned.push({ scoreTick: a.scoreTick, midiTick: Math.max(0, a.midiTick) });
+          continue;
+        }
+        if (a.scoreTick <= last.scoreTick) continue;
+        cleaned.push({
+          scoreTick: a.scoreTick,
+          midiTick: Math.max(last.midiTick + 1, a.midiTick)
+        });
+      }
+
+      const tickArr = scoreStarts.map(tick => {
+        const mapped = Math.round(mapScoreTickToMidiTick(tick, cleaned));
+        return Math.max(0, Math.min(midiEndTick, mapped));
+      });
+      for (let i = 1; i < tickArr.length; i++) {
+        if (tickArr[i] <= tickArr[i - 1]) tickArr[i] = Math.min(midiEndTick, tickArr[i - 1] + 1);
+      }
+      const msArr = tickArr.map(tick => Math.round(midi.header.ticksToSeconds(tick) * 1000));
+      const firstNotes = buildFirstNoteSeekMap(midi, tickArr, msArr);
+      return {
+        ms: msArr,
+        tick: tickArr,
+        seekMs: firstNotes.seekMs,
+        seekTick: firstNotes.seekTick,
+        durationMs: Math.round((midi.duration || 0) * 1000),
+        segmentedAnchorCount: cleaned.length,
+        segmentedAnchors: cleaned.map(a => `${Math.round(a.scoreTick)}:${Math.round(a.midiTick)}`).join(",")
+      };
+    }
+
+    function collectMidiEvents(midi) {
+      const events = [];
+      midi.tracks.forEach(track => {
+        track.notes.forEach(note => {
+          if (typeof note.midi !== "number") return;
+          events.push({
+            tick: note.ticks || 0,
+            pc: ((note.midi % 12) + 12) % 12
+          });
+        });
+      });
+      events.sort((a, b) => a.tick - b.tick || a.pc - b.pc);
+      return events;
+    }
+
+    function makeSlices(events) {
+      const map = new Map();
+      events.forEach(ev => {
+        const key = Math.round(ev.tick);
+        if (!map.has(key)) map.set(key, new Set());
+        map.get(key).add(ev.pc);
+      });
+      return Array.from(map.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([tick, pcs]) => ({ tick, pcs: Array.from(pcs).sort((a, b) => a - b) }));
+    }
+
+    function thinSlices(slices, maxCount = 360) {
+      if (!slices || slices.length <= maxCount) return slices || [];
+      const step = slices.length / maxCount;
+      const out = [];
+      for (let i = 0; i < maxCount; i++) out.push(slices[Math.floor(i * step)]);
+      if (out[out.length - 1] !== slices[slices.length - 1]) out.push(slices[slices.length - 1]);
+      return out;
+    }
+
+    function sliceSimilarity(a, b) {
+      if (!a || !b || a.pcs.length === 0 || b.pcs.length === 0) return -0.25;
+      const aSet = new Set(a.pcs);
+      const bSet = new Set(b.pcs);
+      let overlap = 0;
+      aSet.forEach(pc => { if (bSet.has(pc)) overlap++; });
+      const union = new Set([...a.pcs, ...b.pcs]).size || 1;
+      return overlap / union;
+    }
+
+    function alignEventTimelines(scoreEventsInput, midiEventsInput) {
+      const scoreSlices = thinSlices(makeSlices(scoreEventsInput || []));
+      const midiSlices = thinSlices(makeSlices(midiEventsInput || []));
+      const n = scoreSlices.length;
+      const m = midiSlices.length;
+      if (n === 0 || m === 0) return [{ scoreTick: 0, midiTick: 0 }];
+
+      const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(-Infinity));
+      const bt = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(""));
+      dp[0][0] = 0;
+      for (let i = 1; i <= n; i++) { dp[i][0] = dp[i - 1][0] - 0.45; bt[i][0] = "skipScore"; }
+      for (let j = 1; j <= m; j++) { dp[0][j] = dp[0][j - 1] - 0.10; bt[0][j] = "skipMidi"; }
+
+      for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+          const sim = sliceSimilarity(scoreSlices[i - 1], midiSlices[j - 1]);
+          let best = dp[i - 1][j - 1] + sim;
+          let move = "match";
+          const skipScore = dp[i - 1][j] - 0.45;
+          if (skipScore > best) { best = skipScore; move = "skipScore"; }
+          const skipMidi = dp[i][j - 1] - 0.10;
+          if (skipMidi > best) { best = skipMidi; move = "skipMidi"; }
+          dp[i][j] = best;
+          bt[i][j] = move;
+        }
+      }
+
+      const anchors = [];
+      let i = n;
+      let j = m;
+      while (i > 0 || j > 0) {
+        const move = bt[i][j];
+        if (move === "match") {
+          const sim = sliceSimilarity(scoreSlices[i - 1], midiSlices[j - 1]);
+          if (sim >= 0.34) {
+            anchors.push({ scoreTick: scoreSlices[i - 1].tick, midiTick: midiSlices[j - 1].tick });
+          }
+          i--; j--;
+        } else if (move === "skipScore") {
+          i--;
+        } else {
+          j--;
+        }
+      }
+      anchors.reverse();
+      anchors.unshift({ scoreTick: 0, midiTick: 0 });
+      return anchors.filter((a, idx, arr) => idx === 0 || a.scoreTick > arr[idx - 1].scoreTick);
+    }
+
+    function mapScoreTickToMidiTick(scoreTick, anchors) {
+      if (!anchors || anchors.length === 0) return scoreTick;
+      if (scoreTick <= anchors[0].scoreTick) return anchors[0].midiTick;
+      for (let i = 0; i < anchors.length - 1; i++) {
+        const a = anchors[i];
+        const b = anchors[i + 1];
+        if (scoreTick <= b.scoreTick) {
+          const span = b.scoreTick - a.scoreTick;
+          const ratio = span > 0 ? (scoreTick - a.scoreTick) / span : 0;
+          return a.midiTick + (b.midiTick - a.midiTick) * ratio;
+        }
+      }
+      const prev = anchors[anchors.length - 2] || anchors[0];
+      const last = anchors[anchors.length - 1];
+      const span = last.scoreTick - prev.scoreTick;
+      const ratio = span > 0 ? (scoreTick - last.scoreTick) / span : 0;
+      return last.midiTick + (last.midiTick - prev.midiTick) * ratio;
+    }
+
+    function getLastNoteEndTick(midi) {
+      let last = 0;
+      midi.tracks.forEach(track => {
+        track.notes.forEach(note => {
+          const start = note.ticks || 0;
+          const dur = note.durationTicks || 0;
+          last = Math.max(last, start + dur);
+        });
+      });
+      return last || midi.durationTicks || 0;
+    }
+
+    function applyMeasureOffset(boundaries, offset, scoreMeasureCount) {
+      if (!scoreMeasureCount) return boundaries;
+      const msArr = [];
+      const tickArr = [];
+      const seekMsArr = [];
+      const seekTickArr = [];
+      for (let i = 0; i < scoreMeasureCount; i++) {
+        const midiIdx = Math.max(0, Math.min(boundaries.ms.length - 1, i + offset));
+        msArr.push(boundaries.ms[midiIdx]);
+        tickArr.push(boundaries.tick[midiIdx]);
+        seekMsArr.push((boundaries.seekMs || boundaries.ms)[midiIdx]);
+        seekTickArr.push((boundaries.seekTick || boundaries.tick)[midiIdx]);
+      }
+      return { ms: msArr, tick: tickArr, seekMs: seekMsArr, seekTick: seekTickArr, durationMs: boundaries.durationMs };
+    }
+
+    function applyMeasureMapping(boundaries, mapping, scoreMeasureCount, driftMeasures = 0) {
+      if (!mapping || mapping.length === 0) return applyMeasureOffset(boundaries, 0, scoreMeasureCount);
+      const msArr = [];
+      const tickArr = [];
+      const seekMsArr = [];
+      const seekTickArr = [];
+      const count = scoreMeasureCount || mapping.length;
+      for (let i = 0; i < count; i++) {
+        const mapped = mapping[i] ?? i;
+        const drift = count > 1 ? driftMeasures * (i / (count - 1)) : 0;
+        const midiPos = Math.max(0, Math.min(boundaries.ms.length - 1, mapped + drift));
+        const sample = sampleBoundaryAt(boundaries, midiPos);
+        msArr.push(sample.ms);
+        tickArr.push(sample.tick);
+        seekMsArr.push(sample.seekMs);
+        seekTickArr.push(sample.seekTick);
+      }
+      return { ms: msArr, tick: tickArr, seekMs: seekMsArr, seekTick: seekTickArr, durationMs: boundaries.durationMs };
+    }
+
+    function estimateLinearDrift(mapping, scoreCount, midiCount) {
+      if (!mapping || mapping.length < 2) return 0;
+      let identity = true;
+      for (let i = 0; i < mapping.length; i++) {
+        if (mapping[i] !== i) { identity = false; break; }
+      }
+      // If MIDI has one more measure but content matching stays identity, the
+      // residual error is usually a gradual timeline drift. In observed playback
+      // the previous negative drift made the mismatch worse, so compensate toward
+      // the later MIDI boundary as the score advances.
+      if (identity && midiCount === scoreCount + 1) return 1.0;
+      return 0;
+    }
+
+    function sampleBoundaryAt(boundaries, pos) {
+      const maxIdx = boundaries.ms.length - 1;
+      const lo = Math.max(0, Math.min(maxIdx, Math.floor(pos)));
+      const hi = Math.max(0, Math.min(maxIdx, Math.ceil(pos)));
+      const t = hi === lo ? 0 : pos - lo;
+      const lerp = (arr, fallback) => {
+        const source = arr || fallback;
+        const a = source[lo] ?? 0;
+        const b = source[hi] ?? a;
+        return Math.round(a + (b - a) * t);
+      };
+      return {
+        ms: lerp(boundaries.ms, boundaries.ms),
+        tick: lerp(boundaries.tick, boundaries.tick),
+        seekMs: lerp(boundaries.seekMs, boundaries.ms),
+        seekTick: lerp(boundaries.seekTick, boundaries.tick)
+      };
+    }
+
+    function makeEmptyMeasureProfile() {
+      return { pcs: new Set(), pitches: [], firstPitch: null, events: [] };
+    }
+
+    function parseMusicXmlProfile(xmlString, midiPpq) {
+      const doc = new DOMParser().parseFromString(xmlString, "application/xml");
+      const parseError = Array.from(doc.getElementsByTagName("*")).find(el => el.localName === "parsererror");
+      if (parseError) return { measures: [], measureTicks: [], events: [] };
+
+      const children = (el, name) => Array.from(el.children).filter(child => child.localName === name);
+      const firstDesc = (el, name) => Array.from(el.getElementsByTagName("*")).find(child => child.localName === name);
+      const measures = [];
+      const measureTicks = [];
+      const parts = Array.from(doc.getElementsByTagName("*")).filter(el => el.localName === "part");
+      for (const part of parts) {
+        let divisions = 1;
+        let beats = 4;
+        let beatType = 4;
+        const partMeasures = children(part, "measure");
+        for (let i = 0; i < partMeasures.length; i++) {
+          if (!measures[i]) measures[i] = makeEmptyMeasureProfile();
+          const target = measures[i];
+          let posTicks = 0;
+          let maxTicks = 0;
+          for (const el of Array.from(partMeasures[i].children)) {
+            if (el.localName === "attributes") {
+              const divText = firstDesc(el, "divisions")?.textContent?.trim();
+              if (divText) divisions = Math.max(1, parseInt(divText, 10) || divisions);
+              const time = firstDesc(el, "time");
+              if (time) {
+                const beatsText = firstDesc(time, "beats")?.textContent?.trim();
+                const beatTypeText = firstDesc(time, "beat-type")?.textContent?.trim();
+                if (beatsText) beats = parseInt(beatsText, 10) || beats;
+                if (beatTypeText) beatType = parseInt(beatTypeText, 10) || beatType;
+              }
+              continue;
+            }
+            if (el.localName === "backup") {
+              const dur = parseInt(firstDesc(el, "duration")?.textContent || "0", 10);
+              posTicks = Math.max(0, posTicks - dur * midiPpq / divisions);
+              continue;
+            }
+            if (el.localName === "forward") {
+              const dur = parseInt(firstDesc(el, "duration")?.textContent || "0", 10);
+              posTicks += dur * midiPpq / divisions;
+              maxTicks = Math.max(maxTicks, posTicks);
+              continue;
+            }
+            if (el.localName !== "note") continue;
+
+            const isChord = !!firstDesc(el, "chord");
+            const dur = parseInt(firstDesc(el, "duration")?.textContent || "0", 10);
+            const pitch = firstDesc(el, "pitch");
+            if (pitch && !firstDesc(el, "rest")) {
+              const step = firstDesc(pitch, "step")?.textContent?.trim();
+              const octaveText = firstDesc(pitch, "octave")?.textContent?.trim();
+              if (step && octaveText) {
+                const alter = parseInt(firstDesc(pitch, "alter")?.textContent || "0", 10);
+                const octave = parseInt(octaveText, 10);
+                const base = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[step];
+                if (typeof base === "number" && !isNaN(octave) && !isNaN(alter)) {
+                  const midiPitch = (octave + 1) * 12 + base + alter;
+                  target.pitches.push(midiPitch);
+                  target.pcs.add(((midiPitch % 12) + 12) % 12);
+                  if (target.firstPitch === null) target.firstPitch = midiPitch;
+                  target.events.push({ localTick: posTicks, pc: ((midiPitch % 12) + 12) % 12 });
+                }
+              }
+            }
+            if (!isChord && dur > 0) {
+              posTicks += dur * midiPpq / divisions;
+              maxTicks = Math.max(maxTicks, posTicks);
+            }
+          }
+          const expectedTicks = beats * (4 / beatType) * midiPpq;
+          const partMeasureTicks = maxTicks > 0 ? maxTicks : expectedTicks;
+          measureTicks[i] = Math.max(measureTicks[i] || 0, partMeasureTicks);
+        }
+      }
+      const profile = measures.map(m => ({
+        pcs: Array.from(m.pcs).sort((a, b) => a - b),
+        firstPitch: m.firstPitch,
+        noteCount: m.pitches.length
+      }));
+      const events = [];
+      let measureStart = 0;
+      for (let i = 0; i < measures.length; i++) {
+        const measure = measures[i];
+        if (measure) {
+          measure.events.forEach(ev => {
+            events.push({ tick: Math.round(measureStart + ev.localTick), pc: ev.pc });
+          });
+        }
+        measureStart += Math.max(1, measureTicks[i] || midiPpq * 4);
+      }
+      events.sort((a, b) => a.tick - b.tick || a.pc - b.pc);
+      return { measures: profile, measureTicks, events };
+    }
+
+    function buildMidiMeasureProfile(midi, tickArr) {
+      const measures = tickArr.map(() => makeEmptyMeasureProfile());
+      const findMeasure = (tick) => {
+        let lo = 0, hi = tickArr.length - 1, ans = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (tickArr[mid] <= tick) { ans = mid; lo = mid + 1; }
+          else hi = mid - 1;
+        }
+        return ans;
+      };
+      midi.tracks.forEach(track => {
+        track.notes.forEach(note => {
+          const pitch = typeof note.midi === "number" ? note.midi : null;
+          if (pitch === null) return;
+          const idx = findMeasure(note.ticks || 0);
+          const target = measures[idx];
+          if (!target) return;
+          target.pitches.push(pitch);
+          target.pcs.add(((pitch % 12) + 12) % 12);
+          if (target.firstPitch === null) target.firstPitch = pitch;
+        });
+      });
+      return measures.map(m => ({
+        pcs: Array.from(m.pcs).sort((a, b) => a - b),
+        firstPitch: m.firstPitch,
+        noteCount: m.pitches.length
+      }));
+    }
+
+    function estimateMeasureOffset(scoreMeasures, midiMeasures) {
+      const maxOffset = 16;
+      let best = { offset: 0, score: -Infinity };
+      for (let offset = -maxOffset; offset <= maxOffset; offset++) {
+        let score = 0;
+        let compared = 0;
+        const startScore = Math.max(0, -offset);
+        const startMidi = Math.max(0, offset);
+        const limit = Math.min(24, scoreMeasures.length - startScore, midiMeasures.length - startMidi);
+        for (let i = 0; i < limit; i++) {
+          const s = scoreMeasures[startScore + i];
+          const m = midiMeasures[startMidi + i];
+          if (!s || !m || s.noteCount === 0 || m.noteCount === 0) continue;
+          compared++;
+          const sSet = new Set(s.pcs);
+          const mSet = new Set(m.pcs);
+          let overlap = 0;
+          sSet.forEach(pc => { if (mSet.has(pc)) overlap++; });
+          const union = new Set([...s.pcs, ...m.pcs]).size || 1;
+          score += overlap / union;
+          if (s.firstPitch !== null && m.firstPitch !== null && (s.firstPitch % 12) === (m.firstPitch % 12)) score += 0.35;
+        }
+        if (compared >= 4) score /= compared;
+        else score = -Infinity;
+        if (score > best.score) best = { offset, score };
+      }
+      if (!isFinite(best.score) || best.score < 0.35) return { offset: 0, score: best.score || 0 };
+      return best;
+    }
+
+    function measureSimilarity(scoreMeasure, midiMeasure) {
+      if (!scoreMeasure || !midiMeasure || scoreMeasure.noteCount === 0 || midiMeasure.noteCount === 0) return -0.35;
+      const sSet = new Set(scoreMeasure.pcs);
+      const mSet = new Set(midiMeasure.pcs);
+      let overlap = 0;
+      sSet.forEach(pc => { if (mSet.has(pc)) overlap++; });
+      const union = new Set([...scoreMeasure.pcs, ...midiMeasure.pcs]).size || 1;
+      let score = overlap / union;
+      if (scoreMeasure.firstPitch !== null && midiMeasure.firstPitch !== null
+          && (scoreMeasure.firstPitch % 12) === (midiMeasure.firstPitch % 12)) {
+        score += 0.25;
+      }
+      const countRatio = Math.min(scoreMeasure.noteCount, midiMeasure.noteCount)
+        / Math.max(scoreMeasure.noteCount, midiMeasure.noteCount);
+      score += countRatio * 0.10;
+      return score;
+    }
+
+    function alignScoreMeasures(scoreMeasures, midiMeasures) {
+      const n = scoreMeasures.length;
+      const m = midiMeasures.length;
+      if (n === 0 || m === 0) return { mapping: [], offset: 0, score: 0 };
+
+      const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(-Infinity));
+      const bt = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(""));
+      dp[0][0] = 0;
+      for (let j = 1; j <= m; j++) { dp[0][j] = dp[0][j - 1] - 0.08; bt[0][j] = "skipMidi"; }
+      for (let i = 1; i <= n; i++) { dp[i][0] = dp[i - 1][0] - 0.55; bt[i][0] = "skipScore"; }
+
+      for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+          const sim = measureSimilarity(scoreMeasures[i - 1], midiMeasures[j - 1]);
+          let best = dp[i - 1][j - 1] + sim;
+          let move = "match";
+
+          const skipMidi = dp[i][j - 1] - 0.08;
+          if (skipMidi > best) { best = skipMidi; move = "skipMidi"; }
+
+          const skipScore = dp[i - 1][j] - 0.55;
+          if (skipScore > best) { best = skipScore; move = "skipScore"; }
+
+          dp[i][j] = best;
+          bt[i][j] = move;
+        }
+      }
+
+      const mapping = new Array(n).fill(null);
+      let i = n;
+      let j = m;
+      let matches = 0;
+      let simTotal = 0;
+      while (i > 0 || j > 0) {
+        const move = bt[i][j];
+        if (move === "match") {
+          mapping[i - 1] = j - 1;
+          simTotal += measureSimilarity(scoreMeasures[i - 1], midiMeasures[j - 1]);
+          matches++;
+          i--; j--;
+        } else if (move === "skipMidi") {
+          j--;
+        } else {
+          if (i > 0) i--;
+          else j--;
+        }
+      }
+
+      let last = -1;
+      for (let idx = 0; idx < mapping.length; idx++) {
+        if (mapping[idx] === null) {
+          mapping[idx] = Math.min(m - 1, last + 1);
+        }
+        if (mapping[idx] <= last) mapping[idx] = Math.min(m - 1, last + 1);
+        last = mapping[idx];
+      }
+
+      const offsets = mapping.map((mapped, idx) => mapped - idx);
+      offsets.sort((a, b) => a - b);
+      const medianOffset = offsets[Math.floor(offsets.length / 2)] || 0;
+      return {
+        mapping,
+        offset: medianOffset,
+        score: matches > 0 ? simTotal / matches : 0
+      };
+    }
+
+    window.onNativePlaybackStopped = function () {
+      isNativePlaying = false;
+      try { osmd?.cursor?.hide?.(); } catch (_) {}
+      const overlay = document.getElementById('overlayCursor');
+      if (overlay) overlay.style.display = 'none';
+      lastOverlayMeasure = -1;
+      lastFollowMeasure = -1;
+      if (deferredZoomRender) commitZoomRender(200);
+    };
+
+    function findMeasureIndexByMs(ms) {
+      const arr = activeMeasureBoundaries?.ms;
+      if (!arr || arr.length === 0) return -1;
+      let lo = 0, hi = arr.length - 1, ans = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] <= ms) { ans = mid; lo = mid + 1; }
+        else hi = mid - 1;
+      }
+      return Math.max(0, Math.min(arr.length - 1, ans));
+    }
+
+    function positionOverlayAtPlaybackTime(curMs, durMs) {
+      if (!osmd || isZooming) return;
+      const arr = activeMeasureBoundaries?.ms;
+      if (!arr || arr.length === 0) return;
+      const mIdx = findMeasureIndexByMs(curMs);
+      if (mIdx < 0) return;
+      const startMs = arr[mIdx] || 0;
+      const endMs = (mIdx + 1 < arr.length) ? arr[mIdx + 1] : (durMs || activeMeasureBoundaries.durationMs || startMs + 1);
+      const span = Math.max(1, endMs - startMs);
+      const progress = Math.max(0, Math.min(1, (curMs - startMs) / span));
+      positionOverlayAtMeasureProgress(mIdx, progress);
+    }
+
+    // Kotlin pushes playback progress here. This drives smooth in-measure cursor motion.
+    window.updateProgress = function (curMs, durMs) {
+      isNativePlaying = true;
+      lastProgressAt = Date.now();
+      positionOverlayAtPlaybackTime(Number(curMs) || 0, Number(durMs) || 0);
+      // Follow continuously (not only at measure boundaries) so the page turns as
+      // soon as the bar passes the threshold, even within a long measure. The
+      // dead-zone in followOverlay means this is a no-op until a scroll is needed.
+      if (isAutoFollowEnabled && !isZooming) {
+        followOverlay(lastOverlayPlacement, { allowBackward: false, allowVertical: false });
+      }
+    };
+
+    async function renderScore(data) {
+      const started = performance.now();
+      perfLog("renderScore start", `xmlChars=${data ? data.length : 0} viewport=${window.innerWidth}x${window.innerHeight} canvasW=${document.getElementById('osmdCanvas')?.clientWidth || 0}`);
+      isRenderComplete = false;
+      const canvas = document.getElementById('osmdCanvas');
+      canvas.innerHTML = '';
+      measureBboxCache = new Map();
+      osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay('osmdCanvas', {
+        autoResize: false, drawTitle: false, drawCredits: false, drawComposer: false,
+        renderSingleHorizontalStaffline: isHorizontal,
+        pageFormat: isHorizontal ? 'Endless' : undefined,
+        newSystemFromXML: false,
+        newSystemFromNewPageInXML: false,
+        newPageFromXML: false,
+      });
+      try {
+        const loadStarted = performance.now();
+        await osmd.load(data);
+        perfLog("osmd load done", `loadMs=${Math.round(performance.now() - loadStarted)}`);
+        forceOsmdHorizontalRules(osmd, isHorizontal);
+        osmd.zoom = currentZoom;
+        const renderStarted = performance.now();
+        osmd.render();
+        renderedHorizontalMode = !!isHorizontal;
+        perfLog("osmd render done", `renderMs=${Math.round(performance.now() - renderStarted)}`);
+        renderedZoom = currentZoom;
+        measureBboxCache = new Map();
+        try { osmd.cursor?.hide?.(); } catch (_) {}
+        totalMeasures = osmd.Sheet.SourceMeasures.length;
+        perfLog("renderScore complete", `measures=${totalMeasures} totalMs=${Math.round(performance.now() - started)}`);
+
+        isRenderComplete = true;
+        const setupStarted = performance.now();
+        setupTouchHandlers(canvas);
+        setupTapDetection(canvas);
+        perfLog("score handlers ready", `setupMs=${Math.round(performance.now() - setupStarted)}`);
+        const publishStarted = performance.now();
+        publishMeasureBoundaries();
+        perfLog("initial boundaries published", `publishMs=${Math.round(performance.now() - publishStarted)}`);
+        scheduleScoreAnalysis();
+
+        if (window.AndroidApp && AndroidApp.onScoreLoaded) {
+          AndroidApp.onScoreLoaded(totalMeasures);
+        }
+      } catch (e) {
+        console.error('OSMD render error:', e);
+        if (window.AndroidApp && AndroidApp.onScoreRenderFailed) {
+          AndroidApp.onScoreRenderFailed();
+        }
+      }
+    }
+
+    let renderedZoom = 1.0;
+    let zoomCommitTimer = null;
+    let isZooming = false;
+    let isNativePlaying = false;
+    let deferredZoomRender = false;
+    let lastProgressAt = 0;
+
+    function applyVisualZoom(canvas) {
+      if (!canvas) return;
+      const visualScale = currentZoom / Math.max(renderedZoom, 0.01);
+      canvas.style.transformOrigin = '0 0';
+      canvas.style.transform = `scale(${visualScale})`;
+    }
+
+    function commitZoomRender(delayMs = 900) {
+      if (zoomCommitTimer) clearTimeout(zoomCommitTimer);
+      zoomCommitTimer = setTimeout(() => {
+        zoomCommitTimer = null;
+        const canvas = document.getElementById('osmdCanvas');
+        if (!osmd || !canvas) return;
+        if (isNativePlaying && Date.now() - lastProgressAt < 700) {
+          deferredZoomRender = true;
+          return;
+        }
+        runWhenIdle(() => {
+          if (!osmd || !canvas || isPinching) return;
+          if (isNativePlaying && Date.now() - lastProgressAt < 700) {
+            deferredZoomRender = true;
+            return;
+          }
+          try {
+            isZooming = true;
+            isRenderComplete = false;
+            osmd.zoom = currentZoom;
+            osmd.render();
+            renderedZoom = currentZoom;
+            measureBboxCache = new Map();
+            canvas.style.transform = 'none';
+            isRenderComplete = true;
+            isZooming = false;
+            deferredZoomRender = false;
+            if (lastOverlayMeasure >= 0) positionOverlayAtMeasure(lastOverlayMeasure);
+          } catch (e) {
+            isZooming = false;
+            isRenderComplete = true;
+            console.error("[zoomJS] error during render:", e);
+          }
+        }, 2500);
+      }, delayMs);
+    }
+
+    window.setZoomScale = function(scale) {
+      const minScale = 0.45;
+      const maxScale = 2.0;
+      currentZoom = Math.max(minScale, Math.min(maxScale, scale));
+
+      if (!osmd) return;
+      const canvas = document.getElementById('osmdCanvas');
+      applyVisualZoom(canvas);
+      commitZoomRender(1400);
+    };
+
+    let isPinching = false;
+    let pinchRenderCommitted = false;
+    let pinchTimer = null;
+    let touchHandlersInstalled = false;
+
+    function getDistance(touches) {
+      const dx = touches[0].clientX - touches[1].clientX;
+      const dy = touches[0].clientY - touches[1].clientY;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function setupTouchHandlers(canvas) {
+      if (touchHandlersInstalled) return;
+      touchHandlersInstalled = true;
+
+      let initialDist = 0;
+      let initialZoom = 1.0;
+      let pinchStartScrollX = 0;
+      let pinchStartScrollY = 0;
+      let pinchCenterX = 0;
+      let pinchCenterY = 0;
+
+      // Scroll so the pinch focal point (the midpoint between the two fingers,
+      // captured at gesture start) stays under the same on-screen spot as the zoom
+      // changes. With transformOrigin 0,0 the content scales out from the top-left,
+      // so without this compensation zooming in pushes the score far to the right
+      // (the view appears to jump forward) and zooming out pulls it back.
+      const focalScroll = () => {
+        const r = currentZoom / Math.max(initialZoom, 0.01);
+        return {
+          x: (pinchStartScrollX + pinchCenterX) * r - pinchCenterX,
+          y: (pinchStartScrollY + pinchCenterY) * r - pinchCenterY
+        };
+      };
+
+      canvas.addEventListener('touchstart', function(e) {
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          e.stopPropagation();
+          isPinching = true;
+          pinchRenderCommitted = false;
+          if (zoomCommitTimer) clearTimeout(zoomCommitTimer);
+          if (pinchTimer) clearTimeout(pinchTimer);
+          initialDist = getDistance(e.touches);
+          initialZoom = currentZoom;
+          pinchStartScrollX = currentScrollLeft();
+          pinchStartScrollY = currentScrollTop();
+          pinchCenterX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          pinchCenterY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        }
+      }, { passive: false });
+
+      let pendingVisualScale = 1.0;
+      let rafScheduled = false;
+      canvas.addEventListener('touchmove', function(e) {
+        if (e.touches.length === 2 && isPinching) {
+          e.preventDefault();
+          e.stopPropagation();
+          const dist = getDistance(e.touches);
+          if (initialDist > 0) {
+            const scaleFactor = dist / initialDist;
+            let targetZoom = initialZoom * scaleFactor;
+            targetZoom = Math.max(0.45, Math.min(2.0, targetZoom));
+
+            currentZoom = targetZoom;
+            pendingVisualScale = targetZoom / Math.max(renderedZoom, 0.01);
+
+            // Coalesce CSS transform writes via rAF (no JS->Java bridge during pinch)
+            if (!rafScheduled) {
+              rafScheduled = true;
+              requestAnimationFrame(() => {
+                canvas.style.transformOrigin = '0 0';
+                canvas.style.transform = `scale(${pendingVisualScale})`;
+                const f = focalScroll();
+                scrollScoreTo(f.x, f.y);
+                rafScheduled = false;
+              });
+            }
+          }
+        }
+      }, { passive: false });
+
+      canvas.addEventListener('touchend', function(e) {
+        if (isPinching && !pinchRenderCommitted && e.touches.length < 2) {
+          e.preventDefault();
+          e.stopPropagation();
+          pinchRenderCommitted = true;
+          const f = focalScroll();
+          scrollScoreTo(f.x, f.y);
+
+          if (osmd) {
+            commitZoomRender(1800);
+            if (window.AndroidApp && window.AndroidApp.updateZoomFromJs) {
+              window.AndroidApp.updateZoomFromJs(currentZoom);
+            }
+          }
+
+          // Delay resetting isPinching to prevent accidental tap-to-seek
+          pinchTimer = setTimeout(() => {
+            isPinching = false;
+            pinchRenderCommitted = false;
+            pinchTimer = null;
+          }, 400);
+        }
+      }, { passive: false });
+    }
+
+    function setupTapDetection(canvas) {
+      canvas.onclick = function(event) {
+        if (isPinching) {
+          debugLog("[tapSeekJS] Ignored tap during/after pinch");
+          return;
+        }
+        if (!isRenderComplete || !osmd) {
+          debugLog("[tapSeekJS] Not ready for tap");
+          return;
+        }
+
+        const rect = canvas.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+
+        debugLog("[tapSeekJS] tap canvasX=" + x.toFixed(1) + " canvasY=" + y.toFixed(1));
+
+        const measureIdx = findClosestMeasure(x, y);
+        if (measureIdx !== -1) {
+          if (window.AndroidApp && window.AndroidApp.seekToMeasure) {
+            window.AndroidApp.seekToMeasure(measureIdx);
+          }
+        }
+      };
+    }
+
+    function findClosestMeasure(absX, absY) {
+      if (!osmd) return -1;
+
+      const gs = osmd.GraphicSheet;
+      if (!gs) return -1;
+
+      const zoom = osmd.zoom || 1.0;
+      const unitX = absX / (10.0 * zoom);
+      const unitY = absY / (10.0 * zoom);
+
+      let allMeasures = [];
+      const collectMeasures = (obj) => {
+        if (!obj) return;
+        if (obj.Measures && Array.isArray(obj.Measures)) {
+          for (const m of obj.Measures) if (m) allMeasures.push(m);
+        }
+        if (obj.VerticalGraphicStaffGroups && Array.isArray(obj.VerticalGraphicStaffGroups)) {
+          for (const v of obj.VerticalGraphicStaffGroups) collectMeasures(v);
+        }
+        if (obj.StaffLines && Array.isArray(obj.StaffLines)) {
+          for (const s of obj.StaffLines) collectMeasures(s);
+        }
+      };
+
+      collectMeasures(gs);
+
+      if (allMeasures.length === 0 && gs.MeasureList) {
+        for (const entry of gs.MeasureList) {
+          if (Array.isArray(entry)) {
+            for (const m of entry) if (m) allMeasures.push(m);
+          } else if (entry) {
+            allMeasures.push(entry);
+          }
+        }
+      }
+
+      const getNum = (obj, keys) => {
+        for (const k of keys) {
+          const v = obj[k];
+          if (typeof v === 'number') return v;
+          if (v && typeof v.unit === 'number') return v.unit;
+          if (v && typeof v.realValue === 'number') return v.realValue;
+        }
+        return NaN;
+      };
+
+      let closestMeasureIdx = -1;
+      let minDistance = Infinity;
+      let validCount = 0;
+
+      for (const gm of allMeasures) {
+        const bbox = gm.boundingBox || gm.BoundingBox;
+        if (!bbox) continue;
+        const pos = bbox.absolutePagePosition || bbox.AbsolutePagePosition;
+        const size = bbox.size || bbox.Size;
+        if (!pos || !size) continue;
+
+        const mX = getNum(pos, ['x', '_x', 'left']);
+        const mY = getNum(pos, ['y', '_y', 'top']);
+        const mW = getNum(size, ['width', '_width', 'w']);
+        const mH = getNum(size, ['height', '_height', 'h']);
+        const mNum = getStableMeasureNumber(gm);
+
+        if (isNaN(mX) || isNaN(mY) || isNaN(mW) || isNaN(mH) || isNaN(mNum)) continue;
+        validCount++;
+
+        const centerX = mX + mW / 2;
+        const centerY = mY + mH / 2;
+
+        const vPad = 30.0;
+        if (unitX >= mX && unitX <= mX + mW && unitY >= mY - vPad && unitY <= mY + mH + vPad) {
+          return mNum - 1;
+        }
+
+        const dx = unitX - centerX;
+        const dy = unitY - centerY;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        if (dist < minDistance) {
+          minDistance = dist;
+          closestMeasureIdx = mNum - 1;
+        }
+      }
+
+      if (validCount > 0 && minDistance < 50) {
+        return closestMeasureIdx;
+      }
+
+      return fallbackMeasureDetection(absX);
+    }
+
+    function fallbackMeasureDetection(absX) {
+      if (totalMeasures <= 0) return -1;
+      const canvas = document.getElementById('osmdCanvas');
+      const canvasWidth = canvas.scrollWidth || canvas.offsetWidth;
+      const ratio = Math.max(0, Math.min(1, absX / canvasWidth));
+      return Math.floor(ratio * totalMeasures);
+    }
+
+    let lastOverlayMeasure = -1;
+
+    function getOrCreateOverlay() {
+      let overlay = document.getElementById('overlayCursor');
+      if (overlay) return overlay;
+      const canvas = document.getElementById('osmdCanvas');
+      if (!canvas) return null;
+      overlay = document.createElement('div');
+      overlay.id = 'overlayCursor';
+      overlay.style.visibility = isOverlayVisible ? 'visible' : 'hidden';
+      canvas.appendChild(overlay);
+      return overlay;
+    }
+
+    function getStableMeasureNumber(gm) {
+      // Prefer the source-measure identifier (stable across rendering),
+      // fall back to graphical .MeasureNumber as a last resort.
+      const psm = gm.parentSourceMeasure;
+      if (psm && typeof psm.MeasureNumber === 'number') return psm.MeasureNumber;
+      const sm = gm.sourceMeasure;
+      if (sm && typeof sm.MeasureNumber === 'number') return sm.MeasureNumber;
+      if (typeof gm.MeasureNumber === 'number') return gm.MeasureNumber;
+      if (typeof gm.measureNumber === 'number') return gm.measureNumber;
+      return NaN;
+    }
+
+    function extractMeasureBbox(gm, staffIdx, mIdx, reason) {
+      if (!gm) return null;
+      const bbox = gm.boundingBox || gm.BoundingBox;
+      if (!bbox) return null;
+      const pos = bbox.absolutePagePosition || bbox.AbsolutePagePosition
+        || bbox.absolutePosition || bbox.AbsolutePosition
+        || bbox.relativePosition || bbox.RelativePosition;
+      const size = bbox.size || bbox.Size || bbox;
+      if (!pos || !size) return null;
+      const getNum = (obj, keys) => {
+        for (const k of keys) {
+          const v = obj[k];
+          if (typeof v === 'number') return v;
+          if (v && typeof v.unit === 'number') return v.unit;
+          if (v && typeof v.realValue === 'number') return v.realValue;
+        }
+        return NaN;
+      };
+      const mX = getNum(pos, ['x', 'X', '_x', 'left', 'Left']);
+      const mY = getNum(pos, ['y', 'Y', '_y', 'top', 'Top']);
+      const mW = getNum(size, ['width', 'Width', '_width', 'w', 'W']);
+      const mH = getNum(size, ['height', 'Height', '_height', 'h', 'H']);
+      if (isNaN(mX) || isNaN(mY) || isNaN(mW) || isNaN(mH)) return null;
+      const result = { unitX: mX, unitY: mY, unitW: mW, unitH: mH, mNum: getStableMeasureNumber(gm), staffIdx: staffIdx || 0 };
+      debugLog("[cursorSync] requested=" + mIdx + " selectedMeasureNumber=" + result.mNum
+        + " x=" + mX.toFixed(2) + " y=" + mY.toFixed(2) + " bboxFound=true source=" + reason);
+      return result;
+    }
+
+    function expandBboxToSystemHeight(base, mIdx) {
+      const row = osmd?.GraphicSheet?.MeasureList?.[mIdx];
+      const measures = Array.isArray(row) ? row.filter(Boolean) : (row ? [row] : []);
+      if (!base || measures.length <= 1) return base;
+      let top = base.unitY;
+      let bottom = base.unitY + base.unitH;
+      for (const gm of measures) {
+        const b = extractMeasureBbox(gm, 0, mIdx, "StaffSpan");
+        if (!b) continue;
+        top = Math.min(top, b.unitY);
+        bottom = Math.max(bottom, b.unitY + b.unitH);
+      }
+      return { ...base, unitY: top, unitH: Math.max(base.unitH, bottom - top) };
+    }
+
+    function getMeasureBboxByIndex(mIdx) {
+      if (measureBboxCache.has(mIdx)) return measureBboxCache.get(mIdx);
+      const expectedMeasureNumber = mIdx + 1;
+      const logMiss = (reason) => {
+        debugLog("[cursorSync] requested=" + mIdx
+          + " expectedMeasureNumber=" + expectedMeasureNumber
+          + " selectedMeasureNumber=NONE x=NaN y=NaN staffIndex=-1 bboxFound=false"
+          + (reason ? " reason=" + reason : ""));
+      };
+
+      if (!osmd) { logMiss("noOsmd"); return null; }
+      const gs = osmd.GraphicSheet;
+      if (!gs) { logMiss("noGraphicSheet"); return null; }
+      if (gs.MeasureList && Array.isArray(gs.MeasureList) && mIdx >= 0 && mIdx < gs.MeasureList.length) {
+        const row = gs.MeasureList[mIdx];
+        const gm = Array.isArray(row) ? row.find(Boolean) : row;
+        const direct = extractMeasureBbox(gm, 0, mIdx, "MeasureListIndex");
+        if (direct) {
+          const expanded = expandBboxToSystemHeight(direct, mIdx);
+          measureBboxCache.set(mIdx, expanded);
+          return expanded;
+        }
+      }
+
+      // Collect matching graphical measures with their staff index. We do NOT
+      // rely on raw array order — every candidate must carry its staffIndex so
+      // we can deterministically pick the top staff.
+      const candidates = [];
+      const pushIfMatch = (gm, staffIdx) => {
+        if (!gm) return;
+        const mNum = getStableMeasureNumber(gm);
+        if (mNum !== expectedMeasureNumber) return;
+        candidates.push({ gm, staffIdx: (typeof staffIdx === 'number' ? staffIdx : 0) });
+      };
+
+      // Preferred path: MeasureList[sourceMeasureIdx][staffIdx]
+      if (gs.MeasureList && Array.isArray(gs.MeasureList)) {
+        for (const row of gs.MeasureList) {
+          if (!row) continue;
+          if (Array.isArray(row)) {
+            for (let s = 0; s < row.length; s++) pushIfMatch(row[s], s);
+          } else {
+            pushIfMatch(row, 0);
+          }
+        }
+      }
+
+      // Fallback path: walk the layout tree, recording staffline index
+      if (candidates.length === 0) {
+        const walk = (obj, staffIdx) => {
+          if (!obj) return;
+          if (obj.StaffLines && Array.isArray(obj.StaffLines)) {
+            for (let i = 0; i < obj.StaffLines.length; i++) walk(obj.StaffLines[i], i);
+          }
+          if (obj.Measures && Array.isArray(obj.Measures)) {
+            for (const m of obj.Measures) pushIfMatch(m, staffIdx);
+          }
+          if (obj.VerticalGraphicStaffGroups && Array.isArray(obj.VerticalGraphicStaffGroups)) {
+            for (const v of obj.VerticalGraphicStaffGroups) walk(v, staffIdx);
+          }
+          if (obj.MusicSystems && Array.isArray(obj.MusicSystems)) {
+            for (const sys of obj.MusicSystems) walk(sys, staffIdx);
+          }
+          if (obj.MusicPages && Array.isArray(obj.MusicPages)) {
+            for (const p of obj.MusicPages) walk(p, staffIdx);
+          }
+        };
+        walk(gs, 0);
+      }
+
+      if (candidates.length === 0) { logMiss("noMatch"); return null; }
+
+      // Pick the top staff (smallest staffIndex). Do NOT guess neighbors.
+      candidates.sort((a, b) => a.staffIdx - b.staffIdx);
+      const chosen = candidates[0];
+      const gm = chosen.gm;
+      const staffIdx = chosen.staffIdx;
+
+      const result = extractMeasureBbox(gm, staffIdx, mIdx, "MeasureNumberMatch");
+      if (!result) { logMiss("noBbox"); return null; }
+      measureBboxCache.set(mIdx, result);
+      return result;
+    }
+
+    function positionOverlayAtMeasure(mIdx) {
+      const overlay = getOrCreateOverlay();
+      if (!overlay || !osmd) return null;
+      const bbox = getMeasureBboxByIndex(mIdx);
+      if (!bbox) { overlay.style.display = 'none'; return null; }
+      const z = osmd.zoom || 1.0;
+      const px = bbox.unitX * 10.0 * z;
+      const py = bbox.unitY * 10.0 * z;
+      const ph = bbox.unitH * 10.0 * z;
+      overlay.style.display = 'block';
+      overlay.style.visibility = isOverlayVisible ? 'visible' : 'hidden';
+      overlay.style.transform = `translate(${px}px, ${py}px)`;
+      overlay.style.height = ph + 'px';
+      lastOverlayPlacement = { px, py, ph, mNum: bbox.mNum };
+      return { px, py, ph, mNum: bbox.mNum };
+    }
+
+    function positionOverlayAtMeasureProgress(mIdx, progress) {
+      const overlay = getOrCreateOverlay();
+      if (!overlay || !osmd) return null;
+      const bbox = getMeasureBboxByIndex(mIdx);
+      if (!bbox) { overlay.style.display = 'none'; return null; }
+      const z = osmd.zoom || 1.0;
+      const px = (bbox.unitX + bbox.unitW * Math.max(0, Math.min(1, progress))) * 10.0 * z;
+      const py = bbox.unitY * 10.0 * z;
+      const ph = bbox.unitH * 10.0 * z;
+      overlay.style.display = 'block';
+      overlay.style.visibility = isOverlayVisible ? 'visible' : 'hidden';
+      overlay.style.transform = `translate(${px}px, ${py}px)`;
+      overlay.style.height = ph + 'px';
+      lastOverlayMeasure = mIdx;
+      lastOverlayPlacement = { px, py, ph, mNum: bbox.mNum };
+      return { px, py, ph, mNum: bbox.mNum };
+    }
+
+    // In horizontal-mode the real scroll container is <body> (overflow-x:auto),
+    // while the root <html> has overflow-x:hidden — so window.scrollX stays pinned
+    // at 0 and does NOT reflect the actual scroll offset. Read the effective offset
+    // from whichever element actually holds it (mirrors scrollScoreTo's write side).
+    function currentScrollLeft() {
+      return Math.max(
+        window.scrollX || 0,
+        document.scrollingElement ? document.scrollingElement.scrollLeft : 0,
+        document.documentElement ? document.documentElement.scrollLeft : 0,
+        document.body ? document.body.scrollLeft : 0
+      );
+    }
+    function currentScrollTop() {
+      return Math.max(
+        window.scrollY || 0,
+        document.scrollingElement ? document.scrollingElement.scrollTop : 0,
+        document.documentElement ? document.documentElement.scrollTop : 0,
+        document.body ? document.body.scrollTop : 0
+      );
+    }
+
+    function followOverlay(placed, options = {}) {
+      try {
+        // Never move the view while the user is pinch-zooming — the pinch handler
+        // owns the scroll position (focal-point compensation) during that gesture.
+        if (isPinching) return;
+        const overlay = document.getElementById('overlayCursor');
+        if (!overlay || overlay.style.display === 'none') return;
+        const allowBackward = options.allowBackward !== false;
+        const allowVertical = options.allowVertical !== false;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const curLeft = currentScrollLeft();
+        const curTop = currentScrollTop();
+        // Measure the bar's TRUE on-screen position. getBoundingClientRect already
+        // accounts for the #osmdCanvas CSS transform (visual zoom scale =
+        // currentZoom/renderedZoom) and the live scroll offset. The overlay px we
+        // store is in pre-scale OSMD coordinates; using it directly made the scroll
+        // target diverge from the bar by the zoom factor, growing with position
+        // (and therefore with playback time) whenever currentZoom != renderedZoom
+        // (e.g. a pinch-zoom whose re-render is deferred until playback stops).
+        const rect = overlay.getBoundingClientRect();
+        const barScreenX = rect.left;
+        const barScreenY = rect.top;
+        const barH = rect.height;
+        let nextLeft = curLeft;
+        let nextTop = curTop;
+        if (document.body.classList.contains('horizontal-mode')) {
+          // Keep the bar around 30% from the left so upcoming measures stay visible.
+          // Turn the page once it drifts past 65% (instead of waiting until it runs
+          // off the right edge), which made the scroll feel a measure late.
+          if (barScreenX > vw * 0.65) {
+            nextLeft = curLeft + (barScreenX - vw * 0.30);
+          } else if (allowBackward && barScreenX < vw * 0.20) {
+            nextLeft = curLeft + (barScreenX - vw * 0.30);
+          }
+        } else {
+          if (barScreenX > vw * 0.9 || (allowBackward && barScreenX < vw * 0.05)) {
+            nextLeft = curLeft + (barScreenX - vw * 0.25);
+          }
+        }
+        if (allowVertical && document.body.classList.contains('horizontal-mode')) {
+          if (barScreenY + barH > vh * 1.08 || barScreenY < vh * -0.08) {
+            nextTop = curTop + (barScreenY - vh * 0.04);
+          }
+        } else if (allowVertical && (barScreenY + barH > vh * 0.68 || barScreenY < vh * 0.08)) {
+          nextTop = curTop + (barScreenY - vh * 0.22);
+        }
+        nextLeft = Math.max(0, nextLeft);
+        nextTop = Math.max(0, nextTop);
+        if (nextLeft !== curLeft || nextTop !== curTop) {
+          scrollScoreTo(nextLeft, nextTop);
+        }
+      } catch (e) {}
+    }
+
+    function scrollScoreTo(left, top) {
+      const safeLeft = Math.max(0, Math.round(left || 0));
+      const safeTop = Math.max(0, Math.round(top || 0));
+      try { window.scrollTo({ left: safeLeft, top: safeTop, behavior: 'auto' }); } catch (_) {}
+      try {
+        const scroller = document.scrollingElement || document.documentElement || document.body;
+        if (scroller) {
+          scroller.scrollLeft = safeLeft;
+          scroller.scrollTop = safeTop;
+        }
+      } catch (_) {}
+      try {
+        document.documentElement.scrollLeft = safeLeft;
+        document.documentElement.scrollTop = safeTop;
+      } catch (_) {}
+      try {
+        document.body.scrollLeft = safeLeft;
+        document.body.scrollTop = safeTop;
+      } catch (_) {}
+    }
+
+    window.setCursorMeasure = function(mIdx) {
+      if (!osmd) return;
+      lastOverlayMeasure = mIdx;
+      if (isZooming) return;
+
+      // OSMD's own cursor.next() is note/event-based and unreliable for measure jumps.
+      // Hide it and drive a graphical overlay from the measure's bounding box instead.
+      let iterIdx = -1;
+      if (osmd.cursor) {
+        try { iterIdx = osmd.cursor.iterator ? osmd.cursor.iterator.CurrentMeasureIndex : -1; } catch (_) {}
+        try { osmd.cursor.hide(); } catch (_) {}
+      }
+
+      const placed = (isNativePlaying && activeMeasureBoundaries) ? lastOverlayPlacement : positionOverlayAtMeasure(mIdx);
+      if (!placed) return;
+
+      if (isAutoFollowEnabled && mIdx !== lastFollowMeasure) {
+        lastFollowMeasure = mIdx;
+        followOverlay(placed, { allowBackward: false, allowVertical: false });
+      }
+    };
+
+    window.jumpToMeasure = function(mIdx) {
+      if (!osmd) return;
+      const targetIdx = Number(mIdx) || 0;
+      lastOverlayMeasure = targetIdx;
+      lastFollowMeasure = targetIdx;
+      const placed = positionOverlayAtMeasure(targetIdx);
+      if (placed) {
+        followOverlay(placed, { allowBackward: true, allowVertical: true });
+        // Some Android WebView builds ignore the first scroll while the control
+        // panel is recomposing. Repeat once after layout settles.
+        setTimeout(() => followOverlay(placed, { allowBackward: true, allowVertical: true }), 80);
+      }
+    };
+
+    window.setRenderMode = function(hMode) {
+      const started = performance.now();
+      perfLog("setRenderMode start", `horizontal=${!!hMode} hasOsmd=${!!osmd} viewport=${window.innerWidth}x${window.innerHeight}`);
+      const nextHorizontal = !!hMode;
+      const previousHorizontal = !!isHorizontal;
+      isHorizontal = hMode;
+      if (!osmd) {
+        if (isHorizontal) document.body.classList.add('horizontal-mode');
+        else document.body.classList.remove('horizontal-mode');
+        perfLog("setRenderMode stored", `totalMs=${Math.round(performance.now() - started)}`);
+        return;
+      }
+      if (previousHorizontal === nextHorizontal && isRenderComplete && renderedHorizontalMode === nextHorizontal) {
+        if (isHorizontal) document.body.classList.add('horizontal-mode');
+        else document.body.classList.remove('horizontal-mode');
+        if (lastOverlayMeasure >= 0) positionOverlayAtMeasure(lastOverlayMeasure);
+        perfLog("setRenderMode skipped", `unchanged=true totalMs=${Math.round(performance.now() - started)}`);
+        return;
+      }
+      if (isHorizontal) {
+        document.body.classList.add('horizontal-mode');
+        forceOsmdHorizontalRules(osmd, true);
+      } else {
+        document.body.classList.remove('horizontal-mode');
+        forceOsmdHorizontalRules(osmd, false);
+      }
+      try {
+        isRenderComplete = false;
+        osmd.render();
+        renderedHorizontalMode = nextHorizontal;
+        perfLog("setRenderMode rendered", `totalMs=${Math.round(performance.now() - started)}`);
+        renderedZoom = currentZoom;
+        // Clear any residual visual-zoom CSS transform; we just re-rendered at
+        // currentZoom so the intended scale is 1 (mirrors commitZoomRender).
+        const renderedCanvas = document.getElementById('osmdCanvas');
+        if (renderedCanvas) renderedCanvas.style.transform = 'none';
+        measureBboxCache = new Map();
+        isRenderComplete = true;
+        if (lastOverlayMeasure >= 0) positionOverlayAtMeasure(lastOverlayMeasure);
+      } catch (e) { console.error(e); }
+    };
+
+    window.setAutoFollow = function(enabled) {
+      isAutoFollowEnabled = enabled;
+    };
+
+    window.setCursorVisible = function(enabled) {
+      isOverlayVisible = !!enabled;
+      const overlay = getOrCreateOverlay();
+      if (overlay) overlay.style.visibility = isOverlayVisible ? 'visible' : 'hidden';
+    };
+  </script>
+</body>
+</html>

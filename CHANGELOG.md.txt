@@ -1,0 +1,193 @@
+# CHANGELOG
+
+Gemini / ChatGPT / Claude 間で共有可能な変更履歴サマリ。
+新しい変更は先頭に追記。詳細は BUG_LOG.md / PROJECT_CONTEXT.md を参照。
+
+---
+
+## 2026-05-25  再生開始遅延 (silent gap) の原因切り分け用ログ追加 (OBS-002)
+
+### 変更ファイル
+- `app/src/main/java/com/example/midi/MainActivity.kt` (Kotlin のみ / UI 一切変更なし)
+- `PROJECT_CONTEXT.md.txt`
+- `BUG_LOG.md.txt`
+- `CHANGELOG.md.txt`
+
+### 状況訂正
+- 旧来「0:06 付近フリーズ」(BUG-001) の一部は実は **「再生ボタン押下から約 6 秒間音が出ない (フリーズではない)」** だった
+- ANR 対策 (prepareAsync 化等) と独立した問題のため OBS-002 として観察開始
+
+### 一行サマリ
+- **MIDI 自体の先頭無音 / start 後の遅延 / MediaPlayer 状態を切り分けるためのログを Kotlin 側のみに追加。修正は無し (原因確定後に提案)**
+
+### 追加ログ
+1. `MidiTrackMuter.firstNoteOnTimeMs(midi)` 新規追加 (純解析関数)
+   - 全 MTrk から velocity > 0 の最初の Note On 出現までの累積 tick を ms 換算
+   - tempo は track 0 の最初の Set Tempo を採用 (なければ 120 BPM)
+2. `[launchPlayback:bg] firstNoteOnMs=Xms` を applyMutes 直後に出力
+3. `[mp.onPrepared] startCall=Xms currentPositionImmediately=Yms isPlaying=?` を start() 直後に出力
+4. `progressRunnable` の最初の 20 tick (10 秒) は毎 500ms ログ。isPlaying=false 時もログ
+
+### 観測手順
+```
+adb logcat -v time MidiPlayer:D MidiTrackMuter:D AndroidApp:D WebViewJS:D *:S
+```
+- `firstNoteOnMs ≈ 6000` なら MIDI 先頭無音が確定 → 対策: 再生開始時に自動 seek (未実装。要承認)
+- `currentPosition` が 0 から実時間で増えているか / isPlaying の真偽 を観察
+
+### 何を変えていないか
+- UI (HTML / CSS / レイアウト) 完全維持
+- カーソル同期 (撤去状態) のまま
+- 既存の MediaPlayer 制御フロー (prepareAsync / stop-release バックグラウンド / cachedDuration) 完全維持
+- MidiTrackMuter.applyMutes / silenceTrack / hasNoteOn 不変
+- MainActivity クラス本体不変
+
+---
+
+## 2026-05-25  再生カーソル同期の緊急撤去 (BUG-003)
+
+### 変更ファイル
+- `app/src/main/assets/index.html`
+- `PROJECT_CONTEXT.md.txt`
+- `BUG_LOG.md.txt`
+- `CHANGELOG.md.txt`
+
+### 一行サマリ
+- **再生フリーズ再発・OSMD レイアウト崩れを引き起こしたカーソル同期 (1 小節単位簡易同期) を全撤去し、安定版へロールバック。Kotlin 側の修正 (prepareAsync / duration キャッシュ / stop-release バックグラウンド化 / track index 修正) は完全保持。**
+
+### 何を撤去したか
+- ヘルパー定義: `initCursor` / `startCursor` / `stopCursor` / `setCursorToMeasure` / `scrollCursorIntoView` / `totalMeasureCount` / `currentMeasureIndex`
+- 呼び出し箇所:
+  - `updateProgress` 内の小節同期ブロック → `[DISABLED]` コメント
+  - `playBtn` クリック内の `startCursor()` → `[DISABLED]` コメント
+  - `stopBtn` クリック内の `stopCursor()` → `[DISABLED]` コメント
+  - `onNativePlaybackStopped` 内の `stopCursor()` → `[DISABLED]` コメント
+  - `renderScore` 内の `initCursor()` → `[DISABLED]` コメント
+
+### 何を保持したか（破壊禁止対象として明示）
+- Kotlin: `prepareAsync()` 化、`stop()/release()` の bg 退避、`cachedDuration`、`MidiTrackMuter` の numTracks 耐性、全状態遷移ログ、JS console → Logcat ブリッジ
+- JS: デュアルロード方式 (楽譜/音源分離)、MIDI 再生/停止/seek/ミュート UI、MusicXML/MXL 表示
+
+### 原因候補 (詳細は BUG_LOG.md BUG-003)
+1. OSMD Cursor API の更新頻度過多 (500ms tick からのループ呼び出し)
+2. evaluateJavascript の WebView 通信負荷
+3. `scrollIntoView({ behavior: 'smooth' })` と OSMD `autoResize` の競合
+4. MediaPlayer 進捗同期と OSMD カーソル同期の競合
+
+---
+
+## 2026-05-25  再生カーソル同期 (1 小節単位の簡易同期)
+
+### 変更ファイル
+- `app/src/main/assets/index.html`
+- `PROJECT_CONTEXT.md.txt`
+- `CHANGELOG.md.txt`
+
+### 一行サマリ
+- **OSMD カーソル API + 線形補間で、再生位置を 1 小節単位で楽譜上に追従表示。Kotlin 側は変更なし。**
+
+### 何を変えたか
+- index.html にカーソル管理ヘルパーを追加:
+  - `initCursor()`        : 楽譜再描画時に状態リセット (cursor は OSMD 内部でリセットされる)
+  - `startCursor()`       : 再生開始時に reset + show + 進捗 0
+  - `stopCursor()`        : 停止・完了時に reset + hide
+  - `setCursorToMeasure(target)` : 目的小節へ cursor.next() で前進、巻き戻し時のみ reset。`currentMeasureIndex` でガードし変化があった時だけ更新
+  - `scrollCursorIntoView()` : cursor.cursorElement.scrollIntoView({ block:'center' })
+  - `totalMeasureCount()` : osmd.sheet.sourceMeasures.length のラッパ
+- `window.updateProgress(currentMs, durationMs)` 内で目的小節 = floor(currentMs / durationMs * totalMeasures) を算出して setCursorToMeasure を呼ぶ
+- `playBtn` クリックハンドラに `startCursor()` をフック
+- `stopBtn` クリックハンドラに `stopCursor()` をフック
+- `window.onNativePlaybackStopped` (再生完了・エラー時) に `stopCursor()` をフック
+- `renderScore()` の `osmd.render()` 完了直後に `initCursor()` を呼ぶ
+
+### 何を変えていないか
+- Kotlin (MainActivity.kt) 変更なし
+- UI レイアウト・配色・HTML 構造 すべて維持
+- ボタン追加なし
+- 既存 MediaPlayer / WebView 構成 完全維持
+- Tone.js 再導入なし
+
+### 同期方式の前提と精度
+- 「楽譜の総小節数 N」を OSMD から取得
+- 「現在比 r = currentMs / durationMs」と掛けて目的小節 = floor(r × N)
+- 楽譜と MIDI が同曲・同テンポなら精度十分
+- 違う曲やテンポ可変曲では小節単位でズレるが破綻はしない（小節単位の簡易同期として動作）
+- 完全な音符単位同期は OSMD `cursor.iterator.currentTimeStamp` と MIDI tick の対応付けが必要 → 後回し
+
+### Logcat 確認コマンド
+```
+adb logcat -v time MidiPlayer:D MidiTrackMuter:D AndroidApp:D WebViewJS:D *:S
+```
+- `[cursor] init`, `[cursor] start`, `[cursor] stop`, `[cursor] safety limit hit` 等が WebViewJS タグで出力
+
+### 期待動作
+- 再生開始でカーソル表示
+- 500ms ごと（Kotlin の progressRunnable）の updateProgress で対応小節に追従
+- seekBar 操作 → updateProgress 経由で自動同期 (前進・後退とも)
+- 停止・完了でカーソル非表示
+- カーソルが画面外に出る位置に進んだら自動スクロール（中央配置）
+
+---
+
+## 2026-05-25  ANR (0:06 フリーズ) 解消 / トラック index ズレ修正 / 詳細ログ整備
+
+### 変更ファイル
+- `app/src/main/java/com/example/midi/MainActivity.kt`
+- `app/src/main/assets/index.html`
+- `PROJECT_CONTEXT.md.txt`
+- `BUG_LOG.md.txt` (新規)
+- `CHANGELOG.md.txt` (新規)
+
+### 一行サマリ
+- **MediaPlayer の同期ブロッキング呼び出しをメインスレッドから完全排除し、ヘッダ誤りに耐えるチャンク走査と全状態遷移ログを追加**
+
+### 何を変えたか（要点）
+
+**Kotlin (MainActivity.kt)**
+1. `MidiPlayer.setupMediaPlayer()`: `prepare()` を `prepareAsync()` 化。`setOnPreparedListener` から `seekTo` → `start` → `startProgressLoop`
+2. `MidiPlayer.stopInternal()`: `mp.stop()` / `mp.release()` をワーカー Thread に逃がす。参照は事前に null 化
+3. `MidiPlayer`: `@Volatile cachedDuration` を追加。prepare 完了時に一度だけ取得し progressRunnable はキャッシュを参照
+4. `MidiPlayer.progressRunnable`: try/catch を tick 全体に拡張、4 tick (2 秒) ごとに 1 行ログ
+5. `MidiTrackMuter.applyMutes()`: チャンク走査の `chunks.size < numTracks` 制約を撤去。`nextPos <= pos` セーフガード追加。jsIdx→mTrkIdx マッピングをログ
+6. `MidiPlayer` の `play` / `stop` / `seekTo` / `setMute` / `loadMidi` / `clearMidi` / `release` / `sendToJs` / `notifyJsPlaybackStopped` / `launchPlayback` / `setupMediaPlayer` / `stopInternal` 全部に `Log.d` のステート遷移ログを追加 (タイムスタンプ計測込み)
+7. `MidiWebView` の `WebChromeClient` に `onConsoleMessage` を追加。JS の `console.log` / `warn` / `error` を Logcat タグ `WebViewJS` でブリッジ
+
+**HTML (index.html)**
+1. UI は変更なし
+2. MIDI ロード時 / トラック UI 生成時 / 初期ミュート同期時 / 再生・停止・seek 時に `console.log` を追加
+3. `[buildTrackUI] jsIdx=N rawIdx=M name="..." notes=K ch=C` の形式でトラック対応を出力。Kotlin 側 `[applyMutes] mapping` と突合可能
+
+### 何を変えていないか
+- アーキテクチャ (WebView + OSMD + ネイティブ MediaPlayer + addJavascriptInterface) 維持
+- UI レイアウト、ボタン、配色、CSS、HTML 構造 すべて維持
+- ミュート方式 (MIDI 一時ファイル生成 + Velocity=0) 維持
+- Tone.js は再導入していない
+- `MainActivity` の責務範囲・行数は最小限の追加に留めている
+
+### Logcat 確認コマンド
+```
+adb logcat -v time MidiPlayer:D MidiTrackMuter:D AndroidApp:D WebViewJS:D *:S
+```
+
+### 期待される効果
+- 0:06 付近 ANR 解消（メインスレッド非ブロッキング化により本質的に発生し得ない構造）
+- ベース等のミュート不具合解消（チャンク走査の網羅性向上）
+- 不具合再発時の切り分けが Logcat 1 行ごとに可能
+
+---
+
+## 2026-05-24  デュアルロード方式導入
+
+### 変更ファイル
+- `app/src/main/java/com/example/midi/MainActivity.kt`
+- `app/src/main/assets/index.html`
+
+### 一行サマリ
+- **楽譜 (.xml/.mxl) と音源 (.mid) のロードボタンを分離し、互いに状態を干渉させない構造へ**
+
+### 何を変えたか
+- HTML: `<input type="file">` を 2 つに分割 (楽譜用 / 音源用)
+- HTML: 楽譜ハンドラは OSMD 描画のみ更新、音源ハンドラはトラックリスト/ミュート UI/MediaPlayer 準備のみ
+- HTML: 再生コントロール (play/stop/seek) は音源ロード時のみ有効化
+- Kotlin: `AndroidAppBridge.loadFile(b64, ext)` を廃止し `loadScore(b64, ext)` / `loadMidi(b64)` に分離
+- Kotlin: `loadScore` 内では `player.clearMidi()` を呼ばない（楽譜ロードで MIDI 状態を消さない）
